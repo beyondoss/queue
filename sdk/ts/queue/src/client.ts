@@ -19,6 +19,20 @@ export interface TlsOptions {
 
 type MaybeFetch = typeof globalThis.fetch;
 
+/** The certificate settings the caller actually supplied, e.g. `tls.ca`. */
+function tlsSettings(tls: TlsOptions | undefined): string {
+  return (["ca", "cert", "key"] as const)
+    .filter((k) => tls?.[k] != null)
+    .map((k) => `tls.${k}`)
+    .join(", ");
+}
+
+function tlsError(settings: string, why: string): Error {
+  return new Error(
+    `${settings} could not be used: ${why}. Nothing was sent.`,
+  );
+}
+
 function buildTlsFetchPromise(tls: TlsOptions): Promise<MaybeFetch> {
   const cas = Array.isArray(tls.ca) ? tls.ca : tls.ca ? [tls.ca] : undefined;
 
@@ -34,6 +48,9 @@ function buildTlsFetchPromise(tls: TlsOptions): Promise<MaybeFetch> {
     };
     const client = denoNs.createHttpClient({
       caCerts: cas,
+      // Deno 2 names these `cert` / `key`; Deno 1 `certChain` / `privateKey`.
+      cert: tls.cert,
+      key: tls.key,
       certChain: tls.cert,
       privateKey: tls.key,
     });
@@ -76,7 +93,15 @@ function buildTlsFetchPromise(tls: TlsOptions): Promise<MaybeFetch> {
         return f(url, withAgent(init)) as Promise<Response>;
       };
     })
-    .catch(() => globalThis.fetch);
+    .catch((err: unknown) => {
+      const settings = tlsSettings(tls);
+      if (!settings) return globalThis.fetch;
+      throw tlsError(
+        settings,
+        "they need Node, Bun or Deno with the `undici` package loadable"
+          + ` (npm install undici); loading it failed: ${String(err)}`,
+      );
+    });
 }
 
 export { QueueError } from "./errors.js";
@@ -309,6 +334,9 @@ function buildFetch(
   const tlsInit = tlsFetchPromise?.then((f) => {
     resolvedTls = f;
   });
+  // A load failure is thrown by each request; this only stops it from being
+  // an unhandled rejection before the first one.
+  tlsInit?.catch(() => {});
   return async (input, init) => {
     if (tlsInit) await tlsInit;
     const fetchFn = base ?? resolvedTls ?? globalThis.fetch;
@@ -358,6 +386,18 @@ export function createQueueClient<Map extends QueueSchemaMap>(
   const base = url.replace(/\/+$/, "");
   const token = opts?.token ?? env["BEYOND_QUEUE_TOKEN"];
   const { onRequest, onResponse } = opts ?? {};
+
+  const settings = tlsSettings(opts?.tls);
+  if (settings && opts?.fetch) {
+    throw tlsError(
+      settings,
+      "a custom `fetch` was given too; pass one or the other"
+        + " (configure the certificates on your own `fetch`)",
+    );
+  }
+  if (settings && !/^https:/i.test(base)) {
+    throw tlsError(settings, "the URL is not https://");
+  }
 
   const tlsFetchPromise = opts?.tls
     ? buildTlsFetchPromise(opts.tls)
